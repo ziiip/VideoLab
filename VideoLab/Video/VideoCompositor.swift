@@ -82,14 +82,18 @@ class VideoCompositor: NSObject, AVVideoCompositing {
     // MARK: - Private
     func newRenderedPixelBufferForRequest(_ request: AVAsynchronousVideoCompositionRequest) -> CVPixelBuffer? {
         guard let newPixelBuffer = request.renderContext.newPixelBuffer() else {
+            print("[PreviewRenderFailure] time=\(request.compositionTime.seconds) stage=allocateOutput size=\(request.renderContext.size)")
             return nil
         }
         
         let rendered = layerCompositor.renderPixelBuffer(newPixelBuffer, for: request)
         // Drain converted buffers even when rendering fails partway through.
         let conversionFinished = layerCompositor.finishSourceConversion()
-        let renderingFinished = LayerCompositor.waitForRenderingCommands()
-        guard rendered, conversionFinished, renderingFinished else { return nil }
+        let renderingFinished = LayerCompositor.waitForRenderingCommands(time: request.compositionTime)
+        guard rendered, conversionFinished, renderingFinished else {
+            print("[PreviewRenderFailure] time=\(request.compositionTime.seconds) stage=frameResult rendered=\(rendered) conversionFinished=\(conversionFinished) renderingFinished=\(renderingFinished)")
+            return nil
+        }
         
         return newPixelBuffer
     }

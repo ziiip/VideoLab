@@ -83,9 +83,11 @@ class LayerCompositor {
             return renderHDRPixelBuffer(pixelBuffer, for: request)
         }
         guard let instruction = request.videoCompositionInstruction as? VideoCompositionInstruction else {
+            print("[PreviewRenderFailure] time=\(request.compositionTime.seconds) stage=unexpectedInstruction instruction=\(type(of: request.videoCompositionInstruction)) outputFormat=\(CVPixelBufferGetPixelFormatType(pixelBuffer))")
             return false
         }
         guard let outputTexture = Texture.makeTexture(pixelBuffer: pixelBuffer) else {
+            print("[PreviewRenderFailure] time=\(request.compositionTime.seconds) stage=makeOutputTexture instruction=\(type(of: request.videoCompositionInstruction)) outputFormat=\(CVPixelBufferGetPixelFormatType(pixelBuffer))")
             return false
         }
         Texture.clearTexture(outputTexture)
@@ -128,10 +130,16 @@ class LayerCompositor {
         return Self.waitForRenderingCommands()
     }
 
-    static func waitForRenderingCommands() -> Bool {
-        guard let fence = sharedMetalRenderingDevice.commandQueue.makeCommandBuffer() else { return false }
+    static func waitForRenderingCommands(time: CMTime? = nil) -> Bool {
+        guard let fence = sharedMetalRenderingDevice.commandQueue.makeCommandBuffer() else {
+            print("[PreviewRenderFailure] time=\(time?.seconds ?? .nan) stage=renderFence commandBuffer=unavailable")
+            return false
+        }
         fence.commit()
         fence.waitUntilCompleted()
+        if fence.status != .completed {
+            print("[PreviewRenderFailure] time=\(time?.seconds ?? .nan) stage=renderFence status=\(fence.status.rawValue) error=\(String(describing: fence.error))")
+        }
         return fence.status == .completed
     }
 
@@ -168,8 +176,13 @@ class LayerCompositor {
                      outputTexture: Texture?,
                      enableOutputTextureRead: Bool,
                      for request: AVAsynchronousVideoCompositionRequest) {
-        guard let outputTexture = outputTexture else {
+        func fail(_ stage: String) {
             renderFailed = true
+            let source = videoRenderLayer.renderLayer.source.map { String(describing: type(of: $0)) } ?? "none"
+            print("[PreviewRenderFailure] time=\(request.compositionTime.seconds) stage=\(stage) layer=\(ObjectIdentifier(videoRenderLayer)) source=\(source) track=\(videoRenderLayer.trackID) availableTracks=\(request.sourceTrackIDs)")
+        }
+        guard let outputTexture = outputTexture else {
+            fail("outputTextureMissing")
             return
         }
 
@@ -190,7 +203,7 @@ class LayerCompositor {
                 autoreleasepool {
                     if operation.shouldInputSourceTexture {
                         guard let clonedSourceTexture = cloneTexture(from: sourceTexture) else {
-                            renderFailed = true
+                            fail("cloneOperationInput operation=\(type(of: operation))")
                             return
                         }
                         operation.addTexture(clonedSourceTexture, at: 0)
@@ -215,7 +228,7 @@ class LayerCompositor {
             let textureWidth = outputTexture.width
             let textureHeight = outputTexture.height
             guard let groupTexture = sharedMetalRenderingDevice.textureCache.requestTexture(pixelFormat: workingPixelFormat, width: textureWidth, height: textureHeight) else {
-                renderFailed = true
+                fail("allocateGroupTexture")
                 return
             }
             groupTexture.lock()
@@ -241,14 +254,14 @@ class LayerCompositor {
         } else if videoRenderLayer.trackID != kCMPersistentTrackID_Invalid {
             // Texture layer source contains a video track
             guard let pixelBuffer = sourceVideoFrame(for: videoRenderLayer, request: request) else {
-                renderFailed = true
+                fail("sourceFrameMissing")
                 return
             }
             
             guard let videoTexture = bgraVideoTexture(from: pixelBuffer,
                                                       preferredTransform: videoRenderLayer.preferredTransform,
                                                       presentationSize: videoRenderLayer.presentationSize) else {
-                renderFailed = true
+                fail("videoTexture format=\(CVPixelBufferGetPixelFormatType(pixelBuffer)) size=\(CVPixelBufferGetWidth(pixelBuffer))x\(CVPixelBufferGetHeight(pixelBuffer))")
                 return
             }
             
@@ -263,7 +276,7 @@ class LayerCompositor {
             let graphicsColorSpace = source.hdrGraphicsColorSpace
             guard let imageTexture = cloneTexture(from: sourceTexture, isSDROverlay: true,
                                                  graphicsColorSpace: graphicsColorSpace) else {
-                renderFailed = true
+                fail("cloneGraphicsTexture")
                 return
             }
 #if DEBUG
@@ -296,6 +309,7 @@ class LayerCompositor {
     private func prepareRecentVideoFrames(at time: CMTime) {
         if let previousCompositionTime, time < previousCompositionTime {
             recentVideoFrames.removeAll()
+            startDecoders.removeAll()
         } else {
             recentVideoFrames = recentVideoFrames.filter { _, frame in
                 let range = frame.layer.timeRangeInTimeline
@@ -303,14 +317,115 @@ class LayerCompositor {
                     time - frame.compositionTime <= maximumTailFrameHoldDuration
             }
         }
+        startDecoders = startDecoders.filter { _, decoder in
+            decoder.layer.timeRangeInTimeline.containsTime(time) &&
+                time - decoder.layer.timeRangeInTimeline.start < CMTime(value: 1, timescale: 4)
+        }
         previousCompositionTime = time
     }
+
+    // One decoder per affected layer. Only keep the displayed sample and one lookahead.
+    private final class StartDecoder {
+        let layer: VideoRenderLayer
+        let reader: AVAssetReader
+        let output: AVAssetReaderTrackOutput
+        let selection: CMTimeRange
+        let resumeTime: CMTime
+        private var current: CMSampleBuffer?
+        private var next: CMSampleBuffer?
+
+        init?(layer: VideoRenderLayer, hdr: Bool, missing: Bool) {
+            guard let source = layer.renderLayer.source,
+                  let track = source.tracks(for: .video).first,
+                  let asset = track.asset as? AVURLAsset, asset.url.isFileURL else { return nil }
+            let range = source.selectedTimeRange
+            guard track.timeRange.containsTime(range.start) else { return nil }
+            let cursor = track.makeSampleCursor(presentationTimeStamp: range.start)
+            var sync = track.timeRange.start
+            var resume = range.start
+            if let cursor {
+                // Leading pictures follow their CRA in decode order but precede it in presentation.
+                repeat {
+                    let info = cursor.currentSampleSyncInfo
+                    if info.sampleIsFullSync.boolValue || info.sampleIsPartialSync.boolValue {
+                        let pts = cursor.presentationTimeStamp
+                        if pts <= range.start {
+                            sync = max(pts, track.timeRange.start)
+                            break
+                        }
+                        resume = pts
+                    }
+                } while cursor.stepInDecodeOrder(byCount: -1) != 0
+            }
+            guard missing || resume > range.start else { return nil }
+            guard let decoder = try? AVAssetReader(asset: asset) else { return nil }
+            let format = hdr ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA
+            let frames = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: format,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
+            ])
+            frames.alwaysCopiesSampleData = false
+            guard decoder.canAdd(frames) else { return nil }
+            decoder.add(frames)
+            // Allow references after the cut as well. Stop pulling once the requested frame is known.
+            decoder.timeRange = CMTimeRange(start: sync, end: track.timeRange.end)
+            guard decoder.startReading() else {
+                print("[PreviewStartRecovery] startError=\(String(describing: decoder.error))")
+                return nil
+            }
+            self.layer = layer
+            reader = decoder
+            output = frames
+            selection = range
+            resumeTime = resume
+        }
+
+        deinit { reader.cancelReading() }
+
+        func frame(at target: CMTime) -> CVPixelBuffer? {
+            while let sample = next ?? output.copyNextSampleBuffer() {
+                next = nil
+                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                guard pts.isNumeric, CMSampleBufferGetImageBuffer(sample) != nil else { continue }
+                if pts > target {
+                    next = sample
+                    break
+                }
+                current = sample
+                if pts == target { break }
+            }
+            guard reader.status != .failed, let current else {
+                print("[PreviewStartRecovery] target=\(target.seconds) error=\(String(describing: reader.error))")
+                return nil
+            }
+            return CMSampleBufferGetImageBuffer(current)
+        }
+    }
+
+    private var startDecoders: [ObjectIdentifier: StartDecoder] = [:]
 
     private func sourceVideoFrame(for layer: VideoRenderLayer,
                                   request: AVAsynchronousVideoCompositionRequest) -> CVPixelBuffer? {
         let key = ObjectIdentifier(layer)
         let time = request.compositionTime
-        if let buffer = request.sourceFrame(byTrackID: layer.trackID) {
+        let supplied = request.sourceFrame(byTrackID: layer.trackID)
+        let elapsed = time - layer.timeRangeInTimeline.start
+        if elapsed >= .zero, elapsed < CMTime(value: 1, timescale: 4),
+           time < layer.timeRangeInTimeline.end {
+            if startDecoders[key] == nil, supplied == nil || elapsed == .zero {
+                startDecoders[key] = StartDecoder(layer: layer, hdr: hdr, missing: supplied == nil)
+            }
+            if let decoder = startDecoders[key] {
+                let target = decoder.selection.start + elapsed
+                if decoder.selection.containsTime(target), supplied == nil || target < decoder.resumeTime {
+                    if let frame = decoder.frame(at: target) { return frame }
+                } else {
+                    startDecoders[key] = nil
+                }
+            }
+        }
+        if let buffer = supplied {
 #if DEBUG
             if recentVideoFrames[key] == nil, let source = layer.renderLayer.source,
                let track = source.tracks(for: .video).first {
@@ -440,9 +555,15 @@ class LayerCompositor {
     // Converted pool buffers must remain alive until Metal finishes sampling them.
     func finishSourceConversion() -> Bool {
         guard !convertedBuffers.isEmpty else { return !renderFailed }
-        guard let completion = sharedMetalRenderingDevice.commandQueue.makeCommandBuffer() else { return false }
+        guard let completion = sharedMetalRenderingDevice.commandQueue.makeCommandBuffer() else {
+            print("[PreviewRenderFailure] time=\(previousCompositionTime?.seconds ?? .nan) stage=sourceConversionFence commandBuffer=unavailable")
+            return false
+        }
         completion.commit()
         completion.waitUntilCompleted()
+        if completion.status != .completed {
+            print("[PreviewRenderFailure] time=\(previousCompositionTime?.seconds ?? .nan) stage=sourceConversionFence status=\(completion.status.rawValue) error=\(String(describing: completion.error))")
+        }
         convertedBuffers.removeAll()
         return completion.status == .completed && !renderFailed
     }
