@@ -34,9 +34,14 @@ public class BlendOperation: BasicOperation {
         }
     }
     
+    var sdrGraphics: Float = 0 {
+        didSet { uniformSettings["sdrGraphics"] = sdrGraphics }
+    }
+
     public init() {
         super.init(vertexFunctionName: "blendOperationVertex", fragmentFunctionName: "blendOperationFragment", numberOfInputs: 1)
         
+        ({ sdrGraphics = 0 })()
         ({ blendMode = BlendModeNormal })()
         ({ blendOpacity = 1.0 })()
     }

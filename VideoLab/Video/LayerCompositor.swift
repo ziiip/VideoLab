@@ -198,7 +198,7 @@ class LayerCompositor {
         // The steps to render the texture layer
         // Step 1: Handle its own operations
         // Step 2: Blend with the previous output texture. The previous output texture is a read back renderbuffer
-        func renderTextureLayer(_ sourceTexture: Texture) {
+        func renderTextureLayer(_ sourceTexture: Texture, sdrGraphics: Bool = false) {
             for operation in videoRenderLayer.renderLayer.operations {
                 autoreleasepool {
                     if operation.shouldInputSourceTexture {
@@ -215,6 +215,7 @@ class LayerCompositor {
                 }
             }
             
+            blendOperation.sdrGraphics = sdrGraphics ? 1 : 0
             blendOutputText(outputTexture,
                             with: sourceTexture,
                             blendMode: videoRenderLayer.renderLayer.blendMode,
@@ -287,7 +288,7 @@ class LayerCompositor {
             }
 #endif
             
-            renderTextureLayer(imageTexture)
+            renderTextureLayer(imageTexture, sdrGraphics: hdr && graphicsReferenceWhiteHLG == nil && graphicsColorSpace != nil)
             // Lock is invoked in the imageTexture method
             imageTexture.unlock()
         } else {
